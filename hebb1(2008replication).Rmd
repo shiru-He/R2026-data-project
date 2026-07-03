@@ -1,0 +1,1283 @@
+﻿---
+title: "hebb1 - 经典Hebb效应复现 (Couture et al., 2008)"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = FALSE, warning = FALSE, message = FALSE)
+```
+
+## 1. 加载包
+
+```{r packages}
+library(tidyverse)
+library(afex)
+library(emmeans)
+library(lmerTest)
+library(ggplot2)
+library(ggpubr)
+library(ggsci)
+library(patchwork)
+library(knitr)
+library(kableExtra)
+```
+
+## 2. 读取与解析数据
+
+### 2.1 解析单个音频文件
+
+```{r parse-function}
+parse_hebb_audio <- function(filepath, subject_id) {
+  lines <- readLines(filepath, warn = FALSE)
+  lines <- lines[nchar(trimws(lines)) > 0]
+  n_trials <- length(lines) / 2
+  trial_list <- vector("list", n_trials)
+  for (i in seq_len(n_trials)) {
+    said_line <- lines[2 * i - 1]
+    clkd_line <- lines[2 * i]
+    trial_num <- as.numeric(str_match(said_line, "\\((\\d+)\\)")[, 2])
+    said_seq  <- str_trim(str_match(said_line, ":\\s*(.*)")[, 2])
+    clkd_seq  <- str_trim(str_match(clkd_line, ":\\s*(.*)")[, 2])
+    said_letters <- str_split(said_seq, "\\s+")[[1]][1:9]
+    clkd_letters <- str_split(clkd_seq, "\\s+")[[1]][1:9]
+    trial_list[[i]] <- tibble(
+      Subject  = subject_id,
+      Trial    = trial_num,
+      Position = 1:9,
+      Target   = said_letters,
+      Response = clkd_letters,
+      Correct  = said_letters == clkd_letters
+    )
+  }
+  bind_rows(trial_list)
+}
+
+demo_path <- "D:/Desktop/homework/R_replication/Hebb/HEBBdataDivided/AudioFirst 101 (F) - Audio.txt"
+demo_data <- parse_hebb_audio(demo_path, "S101")
+cat("Trial 级数据格式（前 18 行 = 前 2 个 trial x 9 个位置）:\n")
+print(head(demo_data, 18), n = 18)
+cat("\n数据维度:", nrow(demo_data), "行 x", ncol(demo_data), "列\n")
+cat("试次数:", n_distinct(demo_data$Trial), "\n")
+cat("序列位置数:", n_distinct(demo_data$Position), "\n")
+```
+
+### 2.2 读取全部 AudioFirst 音频文件
+
+```{r read-all}
+data_dir <- "D:/Desktop/homework/R_replication/Hebb/HEBBdataDivided"
+audio_files <- list.files(data_dir, pattern = "^AudioFirst.* - Audio\\.txt$", full.names = TRUE)
+cat("找到", length(audio_files), "个 AudioFirst 音频文件。\n")
+
+parse_subj_file <- function(fpath) {
+  fname <- basename(fpath)
+  id_str <- str_extract(fname, "[0-9]+")
+  subj_id <- paste0("S", id_str)
+  parse_hebb_audio(fpath, subj_id)
+}
+
+trial_data_raw <- bind_rows(lapply(audio_files, parse_subj_file))
+cat("共解析", n_distinct(trial_data_raw$Subject), "名被试，", nrow(trial_data_raw), "个试次-位置观测。\n")
+```
+
+### 2.3 添加 Block、Hebb 标记与聚合
+
+```{r add-block-hebb}
+trial_data <- trial_data_raw %>% mutate(Block = ceiling(Trial / 4))
+
+hebb_seq_df <- trial_data %>%
+  filter(Trial %% 4 == 0) %>%
+  group_by(Subject, Trial) %>%
+  summarise(Seq = paste(Target, collapse = " "), .groups = "drop") %>%
+  group_by(Subject, Seq) %>%
+  count(name = "Count") %>%
+  slice_max(Count, n = 1, with_ties = FALSE) %>%
+  ungroup() %>%
+  select(Subject, HebbSeq = Seq)
+
+cat("各被试检测到的 Hebb 序列:\n")
+print(hebb_seq_df, n = 20)
+
+trial_data <- trial_data %>%
+  left_join(hebb_seq_df, by = "Subject") %>%
+  mutate(
+    TrialSeq = paste(Target, collapse = " "), .by = c(Subject, Trial)
+  ) %>%
+  mutate(
+    isHebb  = Trial %% 4 == 0 & TrialSeq == HebbSeq,
+    HebbRep = if_else(isHebb, as.integer(Trial / 4), NA_integer_),
+    isNovel = !isHebb
+  ) %>%
+  select(-TrialSeq, -HebbSeq)
+
+trial_summary <- trial_data %>%
+  group_by(Subject, Trial, Block, isHebb, HebbRep, isNovel) %>%
+  summarise(CorrectRate = mean(Correct), .groups = "drop")
+
+hebb_trials <- trial_summary %>% filter(isHebb)
+novel_trials <- trial_summary %>%
+  filter(isNovel) %>%
+  group_by(Subject, Block) %>%
+  summarise(NovelCorrectRate = mean(CorrectRate), .groups = "drop")
+
+hebb_block <- hebb_trials %>%
+  group_by(Subject, Block) %>%
+  summarise(HebbCorrectRate = mean(CorrectRate), .groups = "drop")
+
+block_perf <- hebb_block %>%
+  left_join(novel_trials, by = c("Subject", "Block")) %>%
+  arrange(Subject, Block)
+
+cat("\n数据构建完成:\n")
+cat("  被试数:", n_distinct(trial_data$Subject), "\n")
+cat("  总试次-位置观测:", nrow(trial_data), "\n")
+cat("  Hebb 试次:", sum(trial_summary$isHebb), "\n")
+cat("  Block 数/被试:", n_distinct(trial_summary$Block), "\n")
+```
+
+## 3. 分析 1：经典 Hebb 效应
+
+### 3a. Correct Recall Proportion 输出
+
+```{r analysis1-correct-rate, results='asis'}
+cat("### 3a. 每个被试每 block 的正确率\n\n")
+cat("**Repeated Sequence (Hebb) 正确率:**\n\n")
+
+hebb_print <- hebb_block %>%
+  mutate(Subject = Subject, block = Block, correct_rate = sprintf("%.2f", HebbCorrectRate)) %>%
+  select(Subject, block, correct_rate) %>%
+  pivot_wider(names_from = block, values_from = correct_rate, names_prefix = "B")
+
+print(kable(hebb_print, caption = "Repeated Sequence: 每个被试每 block 正确率"))
+
+cat("\n\n**Novel Sequence 正确率:**\n\n")
+novel_print <- novel_trials %>%
+  mutate(Subject = Subject, block = Block, correct_rate = sprintf("%.2f", NovelCorrectRate)) %>%
+  select(Subject, block, correct_rate) %>%
+  pivot_wider(names_from = block, values_from = correct_rate, names_prefix = "B")
+
+print(kable(novel_print, caption = "Novel Sequence: 每个被试每 block 正确率"))
+```
+
+### 3b. 学习斜率计算与配对 t 检验
+
+```{r analysis1-slope}
+hebb_slopes <- hebb_block %>%
+  group_by(Subject) %>%
+  summarise(HebbSlope = coef(lm(HebbCorrectRate ~ Block))["Block"], .groups = "drop")
+
+novel_slopes <- novel_trials %>%
+  group_by(Subject) %>%
+  summarise(NovelSlope = coef(lm(NovelCorrectRate ~ Block))["Block"], .groups = "drop")
+
+slope_df <- hebb_slopes %>% left_join(novel_slopes, by = "Subject")
+
+cat("=== 每个被试的学习斜率 ===\n")
+print(slope_df, n = 20)
+
+t_slope <- t.test(slope_df$HebbSlope, slope_df$NovelSlope, paired = TRUE)
+
+cat("\n=== 配对 t 检验: Hebb Slope vs Novel Slope ===\n")
+cat(sprintf("Hebb 学习斜率: M = %.4f, SD = %.4f\n", mean(slope_df$HebbSlope), sd(slope_df$HebbSlope)))
+cat(sprintf("Novel 学习斜率: M = %.4f, SD = %.4f\n", mean(slope_df$NovelSlope), sd(slope_df$NovelSlope)))
+cat(sprintf("配对 t 检验: t(%d) = %.5f, p = %.5f\n", t_slope$parameter, t_slope$statistic, t_slope$p.value))
+cat(sprintf("Cohen's d = %.4f\n", mean(slope_df$HebbSlope - slope_df$NovelSlope) / sd(slope_df$HebbSlope - slope_df$NovelSlope)))
+
+# 功效分析
+cat("\n\n=== 功效分析: Hebb vs Novel 斜率差异所需被试量 ===\n")
+d_obs <- mean(slope_df$HebbSlope - slope_df$NovelSlope) / sd(slope_df$HebbSlope - slope_df$NovelSlope)
+cat(sprintf("观测到的 Cohen's d = %.4f\n", d_obs))
+cat(sprintf("当前被试量 n = %d\n", nrow(slope_df)))
+
+if (!requireNamespace("pwr", quietly = TRUE)) install.packages("pwr")
+library(pwr)
+power_res <- pwr.t.test(d = d_obs, power = 0.80, sig.level = 0.05, type = "paired", alternative = "two.sided")
+cat(sprintf("达到 80%% power 所需被试量: n = %.0f\n", ceiling(power_res$n)))
+cat(sprintf("当前被试量 (n=%d) 的统计效力: power = %.3f\n\n", nrow(slope_df),
+    pwr.t.test(d = d_obs, n = nrow(slope_df), sig.level = 0.05, type = "paired", alternative = "two.sided")$power))
+```
+
+### 3c. Figure 1：学习曲线（原文 Figure 1 风格）
+
+```{r fig1-learning-curve, fig.width=8, fig.height=6}
+fig1_data <- block_perf %>%
+  pivot_longer(cols = c(HebbCorrectRate, NovelCorrectRate),
+               names_to = "SequenceType", values_to = "CorrectRate") %>%
+  mutate(SequenceType = recode(SequenceType, HebbCorrectRate = "Repeated", NovelCorrectRate = "Novel"))
+
+fig1_summary <- fig1_data %>%
+  group_by(Block, SequenceType) %>%
+  summarise(Mean = mean(CorrectRate), SE = sd(CorrectRate) / sqrt(n()), .groups = "drop")
+
+ggplot(fig1_summary, aes(x = Block, y = Mean, color = SequenceType, shape = SequenceType)) +
+  geom_line(linewidth = 1) +
+  geom_point(size = 2.5) +
+  geom_errorbar(aes(ymin = Mean - SE, ymax = Mean + SE), width = 0.3) +
+  scale_x_continuous(breaks = 1:12) +
+  scale_y_continuous(limits = c(0, 1), labels = scales::percent_format()) +
+  scale_color_manual(values = c("Repeated" = "#F44336", "Novel" = "#87CEEB")) +
+  labs(title = "Figure 1. Probability of correct recall",
+       subtitle = "12 presentations of the repeated sequence and 12 blocks of nonrepeated sequences.",
+       x = "Presentation", y = "Probability of correct recall",
+       color = "Sequence Type", shape = "Sequence Type") +
+  theme_minimal(base_size = 14) +
+  theme(legend.position = "bottom",
+        plot.title = element_text(face = "bold", size = 13),
+        plot.subtitle = element_text(size = 10, color = "grey40"))
+```
+
+## 4. 分析 2：New Error vs Repeated Error
+
+### 4a. 标记 New Error / Repeated Error
+
+```{r analysis2-classify}
+hebb_detail <- trial_data %>% filter(isHebb) %>% arrange(Subject, Position, HebbRep)
+
+hebb_error_class <- hebb_detail %>%
+  group_by(Subject, Position) %>%
+  mutate(ErrorType = map_chr(seq_len(n()), ~{
+    if (Correct[.x]) return("Correct")
+    if (.x == 1) return("New Error")
+    prev_responses <- Response[1:(.x - 1)]
+    prev_errors <- prev_responses[!Correct[1:(.x - 1)]]
+    if (Response[.x] %in% prev_errors) return("Repeated Error")
+    return("New Error")
+  })) %>%
+  ungroup()
+
+error_block <- hebb_error_class %>%
+  mutate(Block = ceiling(Trial / 4)) %>%
+  group_by(Subject, Block) %>%
+  summarise(
+    correct = sum(ErrorType == "Correct"),
+    new_error = sum(ErrorType == "New Error"),
+    repeated_error = sum(ErrorType == "Repeated Error"),
+    total = n(),
+    .groups = "drop"
+  ) %>%
+  mutate(
+    correct_pct = correct / total,
+    new_error_pct = new_error / total,
+    repeated_error_pct = repeated_error / total
+  )
+
+cat("=== 每个被试每 block 的错误分类 ===\n")
+print(error_block %>% select(Subject, Block, correct, new_error, repeated_error), n = 30)
+```
+
+## 5. 分析 3：Response Learning（核心分析）
+
+### 5a. 计算 Past Occurrences
+
+```{r analysis3-past-occurrences}
+# ---- 每个被试的独特 Hebb 序列目标字母 ----
+# 用于替代硬编码的全局 correct_seq
+hebb_targets <- hebb_seq_df %>%
+  separate(HebbSeq, into = paste0("L", 1:9), sep = "\\s+") %>%
+  pivot_longer(cols = starts_with("L"), names_to = "pos_tmp", values_to = "TargetLetter") %>%
+  mutate(Position = as.integer(str_extract(pos_tmp, "\\d+"))) %>%
+  select(Subject, Position, TargetLetter)
+
+# ---- 原始 PO（基于当前 response 之前的出现次数） ----
+# 用于 GLMM 的 predictor
+hebb_analysis <- hebb_detail %>%
+  left_join(hebb_targets, by = c("Subject", "Position")) %>%
+  arrange(Subject, Position, HebbRep) %>%
+  group_by(Subject, Position) %>%
+  mutate(PastOccurrences = map_int(seq_len(n()), ~{
+    if (.x == 1) return(0L)
+    past_responses <- Response[1:(.x - 1)]
+    sum(past_responses == Response[.x])
+  })) %>%
+  ungroup() %>%
+  mutate(PastOccurrences = pmin(PastOccurrences, 4L))
+
+# ---- 正确 PO（基于正确目标字母之前出现的次数，原文方法） ----
+# 动态使用每个被试的 Hebb 序列目标字母，而非全局 correct_seq
+# 用于 analyses 5b-7 (Tables 1-4, Figures 2-3) 和 Figure 4 的 GLMM
+hebb_analysis <- hebb_analysis %>%
+  group_by(Subject, Position) %>%
+  arrange(HebbRep) %>%
+  mutate(
+    is_correct_target = toupper(Response) == TargetLetter,
+    PO_correct = cumsum(is_correct_target) - is_correct_target
+  ) %>%
+  ungroup()
+
+hebb_po <- hebb_analysis %>% filter(PastOccurrences >= 1)
+
+cat("=== Past Occurrences 计算演示 ===\n\n")
+demo_s101_pos3 <- hebb_analysis %>%
+  filter(Subject == "S101", Position == 3) %>%
+  select(Subject, HebbRep, Position, Target, Response, Correct, PastOccurrences)
+cat("S101 位置 3 的 12 次 Hebb 试次:\n")
+print(demo_s101_pos3, n = 12)
+cat("\nPastOccurrences 上限为 4（原文 Repetitions 1-4）\n\n")
+
+cat("=== Past Occurrences 分布摘要 ===\n")
+po_dist <- hebb_analysis %>% count(PastOccurrences) %>% mutate(Pct = sprintf("%.1f%%", n / sum(n) * 100))
+print(po_dist)
+```
+
+### 5b. 计算 PriorOccurrence 概率（用于表格和图形）
+
+```{r compute-po-probs}
+# ---- 每个被试的相邻位置目标字母（用于换位错误检测） ----
+# correct_seq 是全局硬编码，但每个被试的 Hebb 序列不同，
+# 故从 hebb_targets 动态获取每个位置的目标字母。
+above_target <- hebb_targets %>%
+  mutate(Position = Position + 1) %>%
+  rename(TargetAbove = TargetLetter)
+
+below_target <- hebb_targets %>%
+  mutate(Position = Position - 1) %>%
+  rename(TargetBelow = TargetLetter)
+
+hebb_analysis <- hebb_analysis %>%
+  left_join(above_target, by = c("Subject", "Position")) %>%
+  left_join(below_target, by = c("Subject", "Position"))
+
+# ---- 1. Correct Response Probabilities ----
+# 原文方法: 使用 5a 已计算的 is_correct_target / PO_correct（基于每被试各自的 TargetLetter）
+# 再按 (Position, PO_correct) 分组，Prob = 正确目标字母出现次数 / 总观测数（pool across subjects）
+correct_po <- hebb_analysis %>%
+  filter(PO_correct >= 1, PO_correct <= 4) %>%
+  group_by(Position, PO_correct) %>%
+  summarise(
+    Occasions = sum(is_correct_target),  # total occurrences across all subjects
+    Trials    = n(),                      # total opportunities across all subjects
+    Prob = Occasions / Trials,
+    .groups = "drop"
+  ) %>%
+  rename(PastOccurrences = PO_correct)
+
+# 每个序列位置的斜率
+correct_slopes <- correct_po %>%
+  group_by(Position) %>%
+  summarise(Slope = coef(lm(Prob ~ PastOccurrences))[2],
+            .groups = "drop")
+
+cat("=== Correct Response Probabilities by Position & Prior Occurrences ===\n")
+cat("(Pooled across all ", n_distinct(hebb_analysis$Subject), " AudioFirst subjects)\n\n")
+print(correct_po %>% select(-Occasions, -Trials) %>%
+  pivot_wider(names_from = PastOccurrences, values_from = Prob,
+              names_prefix = "PO", values_fill = NA), n = 9)
+cat("\nSlopes:\n")
+print(correct_slopes, n = 9)
+
+# 均值
+mean_correct_slope <- mean(correct_slopes$Slope)
+cat(sprintf("\nMean Slope (Correct) = %.4f\n", mean_correct_slope))
+
+# ---- 2. Transposition Error Identification ----
+# 换位错误：在位置 P 上回忆了位置 P-1（上方）或 P+1（下方）的正确字母
+# 使用 per-subject TargetAbove / TargetBelow 替代全局 correct_seq
+hebb_classified <- hebb_analysis %>%
+  mutate(
+    resp_upper = toupper(Response),
+    is_above = Position > 1 & !is.na(TargetAbove) & resp_upper == TargetAbove,
+    is_below = Position < 9 & !is.na(TargetBelow) & resp_upper == TargetBelow,
+    error_class = case_when(
+      Correct ~ "Correct",
+      is_above & Position > 1 ~ paste0("T", Position, "-1"),
+      is_below & Position < 9 ~ paste0("T", Position, "+1"),
+      TRUE ~ "Other Error"
+    ),
+    trans_type = if_else(error_class %in% c(
+      paste0("T", rep(1:9, each = 2), c("-1", "+1"))), error_class, NA_character_)
+  )
+
+# ---- 3. Transposition Error Probabilities (pooled per paper method) ----
+# 对每种换位类型: PO_err 计数该换位涉及字母在该位置的出现次数
+# 分母 = 该位置该 PO 水平下的所有观测数（= opportunities）
+# 分子 = 其中实际发生该换位的次数（= occurrences）
+# 均 pooled across all subjects
+# 由于每个被试的 Hebb 序列不同，目标的判断通过 per-subject 相邻位置字母完成
+all_trans <- c("T1+1", "T2-1", "T2+1", "T3-1", "T3+1", "T4-1", "T4+1",
+               "T5-1", "T5+1", "T6-1", "T6+1", "T7-1", "T7+1",
+               "T8-1", "T8+1", "T9-1")
+
+# T*+1 = 该位置+1 的正确字母（下方），T*-1 = 该位置-1 的正确字母（上方）
+trans_lookup <- data.frame(
+  trans_type = all_trans,
+  position = c(1, 2,2, 3,3, 4,4, 5,5, 6,6, 7,7, 8,8, 9),
+  adj_position = c(2, 1,3, 2,4, 3,5, 4,6, 5,7, 6,8, 7,9, 8),  # 相邻位置
+  stringsAsFactors = FALSE
+)
+
+# 逐类型计算（通过 per-subject 相邻目标字母判断）
+trans_list <- vector("list", nrow(trans_lookup))
+for (i in seq_len(nrow(trans_lookup))) {
+  tt <- trans_lookup$trans_type[i]
+  pos <- trans_lookup$position[i]
+  adj_pos <- trans_lookup$adj_position[i]
+  
+  # 获取每个被试在该 trans_type 的相邻位置目标字母
+  adj_target <- hebb_targets %>%
+    filter(Position == adj_pos) %>%
+    select(Subject, tgt = TargetLetter)
+  
+  d <- hebb_classified %>%
+    filter(Position == pos) %>%
+    left_join(adj_target, by = "Subject") %>%
+    group_by(Subject) %>%
+    arrange(HebbRep) %>%
+    mutate(
+      is_err = toupper(Response) == tgt,
+      PO_err = cumsum(is_err) - is_err
+    ) %>%
+    filter(PO_err >= 1, PO_err <= 4) %>%
+    group_by(PO_err) %>%
+    summarise(
+      N_error = sum(is_err),  # occurrences pooled
+      trials = n(),            # opportunities pooled
+      .groups = "drop"
+    ) %>%
+    mutate(Prob = N_error / trials, trans_type = tt)
+  
+  trans_list[[i]] <- d
+}
+trans_detail <- bind_rows(trans_list) %>%
+  rename(PastOccurrences = PO_err)
+
+cat("\n\n=== Transposition Error Probabilities by Type & Prior Occurrences ===\n")
+cat("(Pooled across all ", n_distinct(hebb_analysis$Subject), " AudioFirst subjects)\n\n")
+trans_wide <- trans_detail %>%
+  select(trans_type, PastOccurrences, Prob) %>%
+  pivot_wider(id_cols = trans_type, names_from = PastOccurrences,
+              values_from = Prob, names_prefix = "PO", values_fill = NA)
+for (po in 1:4) {
+  cn <- paste0("PO", po)
+  if (!cn %in% names(trans_wide)) trans_wide[[cn]] <- NA_real_
+}
+trans_wide <- trans_wide[, c("trans_type", paste0("PO", 1:4))]
+print(trans_wide, n = 16)
+
+# 每种换位类型的斜率
+trans_slopes <- trans_detail %>%
+  group_by(trans_type) %>%
+  filter(sum(!is.na(Prob)) >= 3) %>%
+  summarise(Slope = coef(lm(Prob ~ PastOccurrences))[2], .groups = "drop")
+
+cat("\nTransposition Slopes:\n")
+print(trans_slopes, n = 16)
+
+mean_trans_slope <- if (nrow(trans_slopes) > 0) mean(trans_slopes$Slope) else NA_real_
+cat(sprintf("\nMean Slope (Errors) = %.4f\n", mean_trans_slope))
+
+# ---- 4. 预备数据：Figure 2 的散点数据 ----
+fig2_correct <- correct_po %>%
+  mutate(Type = "Correct responses",
+         PastOccurrences = as.numeric(PastOccurrences))
+
+fig2_errors <- trans_detail %>%
+  mutate(Type = "Errors",
+         PastOccurrences = as.numeric(PastOccurrences))
+
+fig2_points <- bind_rows(fig2_correct, fig2_errors)
+```
+
+## 6. 原文风格表格
+
+### 6a. Table 1：被试样本的 12 次 Hebb 试次（基于实际数据）
+
+```{r table1, results='asis'}
+# 选择第一名被试作为演示
+demo_subj <- unique(hebb_analysis$Subject)[1]
+
+# 获取该被试的实际 Hebb 序列字母（动态，不再硬编码 Q/K）
+demo_targets <- hebb_targets %>% filter(Subject == demo_subj) %>% arrange(Position)
+demo_letters <- demo_targets$TargetLetter  # 9 letters
+pos3_l <- demo_letters[3]   # 正确回忆标注列
+pos8_l <- demo_letters[8]   # T8-1 换位发生列
+t8m1_l <- demo_letters[7]   # T8-1 换位的目标字母（位置 7）
+
+cat("### Table 1. Responses Produced by a Sample Participant for the 12 Repeated Sequences\n")
+cat(sprintf("and Identification of the Number of Past Occurrences for Correct Response %s at Position 3\n", pos3_l))
+cat(sprintf("and Transposition Error %s at Position 8\n\n", t8m1_l))
+
+# 提取该被试的 Hebb 试次数据
+t1_raw <- hebb_analysis %>%
+  filter(Subject == demo_subj) %>%
+  arrange(HebbRep, Position)
+
+# 计算正确回忆列（位置 3）上标：此前正确回忆该位置目标字母的次数
+pos3_sup <- t1_raw %>%
+  filter(Position == 3) %>%
+  mutate(PO = cumsum(Correct) - Correct)
+
+# 计算 T8-1 换位列（位置 8）上标：此前 T8-1 换位（= 回忆位置 7 的目标字母）出现的次数
+pos8_sup <- t1_raw %>%
+  filter(Position == 8) %>%
+  mutate(is_T8minus1 = toupper(Response) == t8m1_l,
+         PO = cumsum(is_T8minus1) - is_T8minus1)
+
+# 构建显示矩阵（第 1 列 = 呈现次数，列 2-10 = 序列位置）
+pos_labels <- c("Presentation of the repeated sequence", demo_letters)
+t1_display <- matrix("", nrow = 12, ncol = 10)
+colnames(t1_display) <- pos_labels
+t1_display[, 1] <- as.character(1:12)
+
+for (i_rep in 1:12) {
+  for (pos in 1:9) {
+    cell <- t1_raw %>% filter(HebbRep == i_rep, Position == pos)
+    if (nrow(cell) == 0) next
+    resp <- tolower(cell$Response[1])
+    disp <- resp
+    
+    # 正确回忆列（位置 3）：所有单元格都加上标
+    if (pos == 3) {
+      po_val <- pos3_sup$PO[pos3_sup$HebbRep == i_rep]
+      if (length(po_val) > 0 && !is.na(po_val)) {
+        disp <- paste0(resp, "^", po_val)
+      }
+    }
+    # T8-1 换位列（位置 8）：所有单元格都加上标
+    if (pos == 8) {
+      po_val <- pos8_sup$PO[pos8_sup$HebbRep == i_rep]
+      if (length(po_val) > 0 && !is.na(po_val)) {
+        disp <- paste0(resp, "^", po_val)
+      }
+    }
+    
+    t1_display[i_rep, pos + 1] <- disp  # pos+1 because column 1 is the presentation header
+  }
+}
+
+cat(sprintf("**特殊标注：** 列 %s 的上标表示此前正确回忆 %s 的次数；\n", pos3_l, pos3_l))
+cat(sprintf("列 %s 的上标表示此前错误回忆 %s（T8-1 换位）的次数。\n\n", pos8_l, t8m1_l))
+cat(sprintf("*被试: %s*\n\n", demo_subj))
+print(kable(t1_display, caption = "Table 1. Sample Participant Responses", align = "c") %>%
+  kable_classic(full_width = FALSE, html_font = "Times New Roman") %>%
+  row_spec(0, bold = TRUE,
+    extra_css = "border-top: 2px solid; border-bottom: 1px solid black;") %>%
+  row_spec(12, extra_css = "border-bottom: 2px solid;"))
+
+cat(sprintf("\n\n*Note.* The superscripts in Column %s show the number of past occurrences\n", pos3_l))
+cat(sprintf("of the Correct Response %s. The superscripts in Column %s show the number\n", pos3_l, pos8_l))
+cat(sprintf("of past occurrences for the T8-1 transposition (Error %s).\n", t8m1_l))
+```
+
+### 6b. Table 2：Correct Response Probabilities（基于数据分析结果）
+
+```{r table2, results='asis'}
+cat("### Table 2. Observed Response Probabilities and Slopes for Correct Responses\n")
+cat("on the Repeated Sequence as a Function of Prior Occurrences of That Response\n")
+cat("(Repetitions 1-4)\n\n")
+
+# 构建完整矩阵（9个位置 × 4个PO水平 + Slope）
+t2_mat <- correct_po %>%
+  left_join(correct_slopes, by = "Position") %>%
+  pivot_wider(id_cols = c(Position, Slope),
+              names_from = PastOccurrences, values_from = Prob,
+              names_prefix = "PO")
+
+# 补齐缺失列
+for (po in 1:4) {
+  col_name <- paste0("PO", po)
+  if (!col_name %in% names(t2_mat)) t2_mat[[col_name]] <- NA_real_
+}
+
+t2_display <- data.frame(
+  `Serial.Position` = t2_mat$Position,
+  `1` = sprintf("%.2f", t2_mat$PO1),
+  `2` = sprintf("%.2f", t2_mat$PO2),
+  `3` = sprintf("%.2f", t2_mat$PO3),
+  `4` = sprintf("%.2f", t2_mat$PO4),
+  Slope = sprintf("%.2f", t2_mat$Slope),
+  check.names = FALSE, stringsAsFactors = FALSE
+)
+
+t2_mean <- data.frame(
+  Serial.Position = "M",
+  `1` = sprintf("%.2f", mean(correct_po$Prob[correct_po$PastOccurrences == 1], na.rm = TRUE)),
+  `2` = sprintf("%.2f", mean(correct_po$Prob[correct_po$PastOccurrences == 2], na.rm = TRUE)),
+  `3` = sprintf("%.2f", mean(correct_po$Prob[correct_po$PastOccurrences == 3], na.rm = TRUE)),
+  `4` = sprintf("%.2f", mean(correct_po$Prob[correct_po$PastOccurrences == 4], na.rm = TRUE)),
+  Slope = sprintf("%.2f", mean_correct_slope),
+  check.names = FALSE, stringsAsFactors = FALSE
+)
+
+names(t2_display) <- c("Serial Position", "1", "2", "3", "4", "Slope")
+names(t2_mean) <- c("Serial Position", "1", "2", "3", "4", "Slope")
+
+cat("*注：数据基于本次分析的 ", n_distinct(hebb_analysis$Subject), " 名 AudioFirst 被试。*\n\n")
+print(kable(rbind(t2_display, t2_mean),
+  caption = "Table 2. Correct Response Probabilities", align = c("c", rep("c", 5))) %>%
+  kable_classic(full_width = FALSE, html_font = "Times New Roman") %>%
+  row_spec(0, bold = TRUE, extra_css = "border-top: 2px solid; border-bottom: 1px solid black;") %>%
+  row_spec(nrow(rbind(t2_display, t2_mean)), extra_css = "border-bottom: 2px solid;"))
+```
+
+### 6c. Table 3：Transposition Error Probabilities（基于数据分析结果）
+
+```{r table3, results='asis'}
+cat("### Table 3. Observed Response Probabilities and Slopes for p-1 or p+1\n")
+cat("Transposition Errors on the Repeated Sequence as a Function of Prior Occurrences\n")
+cat("of That Response (Repetitions 1-4)\n\n")
+
+# 所有可能的换位类型（原文 16 种）
+all_trans <- c("T1+1", "T2-1", "T2+1", "T3-1", "T3+1", "T4-1", "T4+1",
+               "T5-1", "T5+1", "T6-1", "T6+1", "T7-1", "T7+1",
+               "T8-1", "T8+1", "T9-1")
+
+# 构建完整矩阵
+t3_display <- data.frame(Transposition = all_trans, stringsAsFactors = FALSE)
+for (po in 1:4) {
+  po_data <- trans_detail %>%
+    filter(PastOccurrences == po) %>%
+    select(trans_type, Prob)
+  t3_display[[as.character(po)]] <- sapply(all_trans, function(tt) {
+    val <- po_data$Prob[po_data$trans_type == tt]
+    if (length(val) == 0 || is.na(val)) "" else sprintf("%.2f", val)
+  })
+}
+
+t3_display$Slope <- sapply(all_trans, function(tt) {
+  val <- trans_slopes$Slope[trans_slopes$trans_type == tt]
+  if (length(val) == 0 || is.na(val)) "" else sprintf("%.2f", val)
+})
+
+t3_mean <- data.frame(
+  Transposition = "M",
+  `1` = sprintf("%.2f", mean(trans_detail$Prob[trans_detail$PastOccurrences == 1], na.rm = TRUE)),
+  `2` = sprintf("%.2f", mean(trans_detail$Prob[trans_detail$PastOccurrences == 2], na.rm = TRUE)),
+  `3` = sprintf("%.2f", mean(trans_detail$Prob[trans_detail$PastOccurrences == 3], na.rm = TRUE)),
+  `4` = sprintf("%.2f", mean(trans_detail$Prob[trans_detail$PastOccurrences == 4], na.rm = TRUE)),
+  Slope = sprintf("%.2f", mean_trans_slope),
+  check.names = FALSE, stringsAsFactors = FALSE
+)
+
+cat("*注：数据基于本次分析的 ", n_distinct(hebb_analysis$Subject), " 名 AudioFirst 被试。*\n\n")
+t3_nrow <- nrow(rbind(t3_display, t3_mean))
+print(kable(rbind(t3_display, t3_mean),
+  caption = "Table 3. Transposition Error Probabilities",
+  align = c("l", rep("c", 5))) %>%
+  kable_classic(full_width = FALSE, html_font = "Times New Roman") %>%
+  row_spec(0, bold = TRUE,
+    extra_css = "border-top: 2px solid; border-bottom: 1px solid black;") %>%
+  row_spec(t3_nrow, extra_css = "border-bottom: 2px solid;"))
+```
+
+### 6d. Table 4：Simulated Probability Matrix（原文 Table 4）
+
+```{r table4, results='asis'}
+cat("### Table 4. Simulated Probabilities of Recalling the Correct Item (Diagonal)\n")
+cat("and Error Probabilities as a Function of Serial Position\n\n")
+
+col_lbl <- c("A", "B", "C", "D", "E", "F", "G", "H", "I")
+t4_mat <- matrix(c(
+  0.75, 0.17, 0.05, 0.03, 0.00, 0.00, 0.00, 0.00, 0.00,
+  0.12, 0.65, 0.12, 0.07, 0.04, 0.00, 0.00, 0.00, 0.00,
+  0.06, 0.15, 0.55, 0.15, 0.06, 0.03, 0.00, 0.00, 0.00,
+  0.03, 0.06, 0.18, 0.45, 0.18, 0.06, 0.04, 0.00, 0.00,
+  0.00, 0.03, 0.07, 0.20, 0.40, 0.20, 0.07, 0.03, 0.00,
+  0.00, 0.00, 0.03, 0.07, 0.22, 0.35, 0.22, 0.07, 0.04,
+  0.00, 0.00, 0.00, 0.06, 0.09, 0.23, 0.30, 0.23, 0.09,
+  0.00, 0.00, 0.00, 0.00, 0.06, 0.13, 0.18, 0.45, 0.18,
+  0.00, 0.00, 0.00, 0.00, 0.00, 0.03, 0.07, 0.20, 0.70
+), nrow = 9, byrow = TRUE)
+
+t4_display <- as.data.frame(t4_mat)
+colnames(t4_display) <- col_lbl
+t4_display <- cbind(Position = 1:9, t4_display)
+# 将 0.00 替换为空格
+fmt_val <- function(x) {
+  s <- sprintf("%.2f", x)
+  ifelse(s == "0.00", "   ", s)
+}
+t4_display <- t4_display %>% mutate(across(everything(), ~ fmt_val(.x)))
+
+print(kable(t4_display,
+  caption = "Table 4. Simulated Probability Matrix",
+  align = c("c", rep("c", 9))) %>%
+  kable_classic(full_width = FALSE, html_font = "Times New Roman") %>%
+  row_spec(0, bold = TRUE,
+    extra_css = "border-top: 2px solid; border-bottom: 1px solid black;") %>%
+  row_spec(9, extra_css = "border-bottom: 2px solid;"))
+```
+
+### 6e. ANOVA: 重复测量方差分析
+
+```{r anova-analysis, results='asis'}
+cat("## ANOVAs: Response Learning Analysis\n\n")
+
+# =========================================================================
+# 设计说明：
+#   Correct:  DV = 正确回忆概率
+#             IV1 = Position (9 水平: 1-9), 被试内
+#             IV2 = PO_correct (4 水平: 1-4), 被试内
+#             设计: 9 × 4 完全被试内重复测量
+#
+#   Errors:   DV = 换位错误概率
+#             IV1 = Transposition Type (16 水平), 被试内
+#             IV2 = PO_err (4 水平: 1-4), 被试内
+#             设计: 16 × 4 完全被试内重复测量
+#
+# 为什么 Correct 和 Errors 都叫 GLMM?
+#   - 两个模型都用的 glmer(family=binomial)，都是 GLMM
+#   - Correct 模型: DV = Correct (0/1), 用 PO_correct 做 predictor, 有随机斜率
+#   - Errors 模型:  DV = isTrans (0/1), 用 PastOccurrences 做 predictor, 只有随机截距
+#   - Figure 2 和 Figure 4 趋势差异原因:
+#   - Figure 2 Correct: 用 per-position PO_correct 的 pooled 经验概率
+#   - Figure 4 Correct: 用 GLMM 的 marginal predictions (re.form=NA), 加了随机效应平滑
+#   - Figure 2 Errors: 用 每种换位类型自己的 PO_err (per-type)
+#   - Figure 4 Errors: 用 原始 PastOccurrences (基于当前 response, 不是 per-type)
+#   - Errors 的 PO 定义不同 → 趋势不同很正常
+# =========================================================================
+
+library(afex)
+library(lmerTest)
+
+# ---- 1. Correct Response ANOVA ----
+cat("### Correct Response ANOVA\n\n")
+cat("设计: Position (9) × PO_correct (4), 完全被试内\n")
+cat(sprintf("被试数: %d\n\n", n_distinct(hebb_analysis$Subject)))
+
+# 计算每个被试每个 (Position, PO_correct) 的观测概率
+# 复用 hebb_analysis 中已计算的 is_correct_target / PO_correct（基于每被试 TargetLetter）
+correct_subj <- hebb_analysis %>%
+  filter(PO_correct >= 1, PO_correct <= 4) %>%
+  group_by(Subject, Position, PO_correct) %>%
+  summarise(
+    Occasions = sum(is_correct_target),
+    Trials = n(),
+    Prob = Occasions / Trials,
+    .groups = "drop"
+  )
+
+# --- 补充分析 A: 原文风格的重复测量 ANOVA（以位置为 id，PO 为 within） ---
+# 原文做法：将 Table 2 的汇总概率进行单因素重复测量 ANOVA，
+# 以 Position (9 水平) 为 subject，PO (4 水平) 为 within 因子
+cat("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n")
+cat("  原文复现: 重复测量 ANOVA（以 Position 为 id）\n")
+cat("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n\n")
+
+correct_po_clean <- correct_po %>%
+  filter(!is.na(Prob)) %>%
+  mutate(PastOccurrences = factor(PastOccurrences))
+
+if (n_distinct(correct_po_clean$Position) >= 2) {
+  correct_aov <- aov_ez(
+    id = "Position", dv = "Prob",
+    within = "PastOccurrences",
+    data = correct_po_clean,
+    type = 3
+  )
+  print(correct_aov)
+  cat("\n")
+  # 提取 PO 主效应（从 anova_table 获取数值列，避免 summary() 的格式化原子向量）
+  po_aov <- correct_aov$anova_table["PastOccurrences", ]
+  cat(sprintf("PO 主效应 (uncorrected): F(%d, %d) = %.5f, p = %.5f, GES = %.5f\n\n",
+              po_aov[["num Df"]], po_aov[["den Df"]],
+              po_aov[["F"]], po_aov[["p.value"]], po_aov[["ges"]]))
+} else {
+  cat("数据不足，无法进行重复测量 ANOVA\n\n")
+}
+
+# --- 主要分析 B: 被试水平 mixed-model ANOVA（更严谨，但 df 与原文不同） ---
+cat("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n")
+cat("  补充: 被试水平 mixed-model ANOVA (lmer)\n")
+cat("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n\n")
+
+correct_lmer <- lmer(Prob ~ factor(Position) * factor(PO_correct) +
+                       (1 | Subject),
+                     data = correct_subj)
+print(anova(correct_lmer, type = 3))
+cat("\n")
+
+correct_po_f <- anova(correct_lmer, type = 3)["factor(PO_correct)", "F value"]
+correct_po_df1 <- anova(correct_lmer, type = 3)["factor(PO_correct)", "NumDF"]
+correct_po_df2 <- anova(correct_lmer, type = 3)["factor(PO_correct)", "DenDF"]
+cat(sprintf("PO 主效应 (lmer): F(%d, %.0f) = %.5f\n\n",
+    correct_po_df1, correct_po_df2, correct_po_f))
+
+# ---- 2. Transposition Error ANOVA ----
+cat("\n### Transposition Error ANOVA\n\n")
+cat("设计: Transposition Type (16) × PO_err (4), 完全被试内\n\n")
+
+# 换位类型查询表（与 5b 一致, 使用 adj_position 而非 correct_seq）
+all_trans <- c("T1+1", "T2-1", "T2+1", "T3-1", "T3+1", "T4-1", "T4+1",
+               "T5-1", "T5+1", "T6-1", "T6+1", "T7-1", "T7+1",
+               "T8-1", "T8+1", "T9-1")
+trans_lookup <- data.frame(
+  trans_type = all_trans,
+  position = c(1, 2,2, 3,3, 4,4, 5,5, 6,6, 7,7, 8,8, 9),
+  adj_position = c(2, 1,3, 2,4, 3,5, 4,6, 5,7, 6,8, 7,9, 8),
+  stringsAsFactors = FALSE
+)
+
+# 逐类型计算每个被试的换位概率（通过 per-subject 相邻目标字母判断）
+trans_subj_list <- vector("list", nrow(trans_lookup))
+for (i in seq_len(nrow(trans_lookup))) {
+  tt <- trans_lookup$trans_type[i]
+  pos <- trans_lookup$position[i]
+  adj_pos <- trans_lookup$adj_position[i]
+  
+  adj_target <- hebb_targets %>%
+    filter(Position == adj_pos) %>%
+    select(Subject, tgt = TargetLetter)
+
+  d <- hebb_classified %>%
+    filter(Position == pos) %>%
+    left_join(adj_target, by = "Subject") %>%
+    group_by(Subject) %>%
+    arrange(HebbRep) %>%
+    mutate(
+      is_err = toupper(Response) == tgt,
+      PO_err = cumsum(is_err) - is_err
+    ) %>%
+    filter(PO_err >= 1, PO_err <= 4) %>%
+    group_by(Subject, PO_err) %>%
+    summarise(
+      N_error = sum(is_err),
+      trials = n(),
+      Prob = N_error / trials,
+      .groups = "drop"
+    ) %>%
+    mutate(trans_type = tt)
+
+  trans_subj_list[[i]] <- d
+}
+trans_subj <- bind_rows(trans_subj_list)
+
+# --- 补充分析 A: 原文风格的重复测量 ANOVA（以换位类型为 id） ---
+cat("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n")
+cat("  原文复现: 重复测量 ANOVA（以 Transposition Type 为 id）\n")
+cat("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n\n")
+
+trans_po_clean <- trans_detail %>%
+  filter(!is.na(Prob)) %>%
+  mutate(PastOccurrences = factor(PastOccurrences))
+
+if (n_distinct(trans_po_clean$trans_type) >= 2) {
+  trans_aov <- aov_ez(
+    id = "trans_type", dv = "Prob",
+    within = "PastOccurrences",
+    data = trans_po_clean,
+    type = 3
+  )
+  print(trans_aov)
+  cat("\n")
+  trans_po_aov <- trans_aov$anova_table["PastOccurrences", ]
+  cat(sprintf("PO 主效应 (uncorrected): F(%d, %d) = %.5f, p = %.5f, GES = %.5f\n\n",
+              trans_po_aov[["num Df"]], trans_po_aov[["den Df"]],
+              trans_po_aov[["F"]], trans_po_aov[["p.value"]], trans_po_aov[["ges"]]))
+} else {
+  cat("数据不足，无法进行重复测量 ANOVA\n\n")
+}
+
+# --- 主要分析 B: 被试水平 mixed-model ANOVA ---
+cat("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n")
+cat("  补充: 被试水平 mixed-model ANOVA (lmer)\n")
+cat("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n\n")
+
+trans_lmer <- lmer(Prob ~ trans_type * factor(PO_err) + (1 | Subject),
+                   data = trans_subj %>% mutate(trans_type = factor(trans_type)))
+print(anova(trans_lmer, type = 3))
+
+trans_po_f <- anova(trans_lmer, type = 3)["factor(PO_err)", "F value"]
+trans_po_df1 <- anova(trans_lmer, type = 3)["factor(PO_err)", "NumDF"]
+trans_po_df2 <- anova(trans_lmer, type = 3)["factor(PO_err)", "DenDF"]
+cat(sprintf("\nPO 主效应 (lmer): F(%d, %.0f) = %.5f\n\n",
+    trans_po_df1, trans_po_df2, trans_po_f))
+
+# ---- 3. 配对 t 检验（斜率汇总检验） ----
+cat("\n### Slope Summary: One-Sample t-test (Slope > 0?)\n\n")
+
+# Correct: 每个被试的均值斜率
+correct_subj_slopes <- correct_subj %>%
+  group_by(Subject, Position) %>%
+  summarise(Slope = coef(lm(Prob ~ PO_correct))[2], .groups = "drop") %>%
+  group_by(Subject) %>%
+  summarise(MeanSlope = mean(Slope, na.rm = TRUE), .groups = "drop")
+
+t_correct <- t.test(correct_subj_slopes$MeanSlope, mu = 0, alternative = "greater")
+cat(sprintf("Correct 斜率: M = %.4f, SD = %.4f\n",
+    mean(correct_subj_slopes$MeanSlope), sd(correct_subj_slopes$MeanSlope)))
+cat(sprintf("One-sample t(%d) = %.5f, p = %.5f\n\n",
+    t_correct$parameter, t_correct$statistic, t_correct$p.value))
+
+# Errors: 每个被试的均值斜率
+trans_subj_slopes <- trans_subj %>%
+  group_by(Subject, trans_type) %>%
+  summarise(Slope = coef(lm(Prob ~ PO_err))[2], .groups = "drop") %>%
+  group_by(Subject) %>%
+  summarise(MeanSlope = mean(Slope, na.rm = TRUE), .groups = "drop")
+
+t_errors <- t.test(trans_subj_slopes$MeanSlope, mu = 0, alternative = "greater")
+cat(sprintf("Errors 斜率: M = %.4f, SD = %.4f\n",
+    mean(trans_subj_slopes$MeanSlope), sd(trans_subj_slopes$MeanSlope)))
+cat(sprintf("One-sample t(%d) = %.5f, p = %.5f\n",
+    t_errors$parameter, t_errors$statistic, t_errors$p.value))
+```
+
+## 7. 数据分析图表
+
+### 7a. Figure 2：实验数据学习曲线（原文 Figure 2 风格，4层: 散点 + 趋势线）
+
+```{r fig2-experimental, fig.width=8, fig.height=6}
+# 计算趋势线参数（通过数据中心的平均斜率线）
+mean_po_correct <- mean(fig2_correct$PastOccurrences, na.rm = TRUE)
+mean_prob_correct <- mean(fig2_correct$Prob, na.rm = TRUE)
+int_correct <- mean_prob_correct - mean_correct_slope * mean_po_correct
+
+mean_po_errors <- mean(fig2_errors$PastOccurrences, na.rm = TRUE)
+mean_prob_errors <- mean(fig2_errors$Prob, na.rm = TRUE)
+int_errors <- mean_prob_errors - mean_trans_slope * mean_po_errors
+
+# X 轴范围取决于实际数据
+x_breaks <- sort(unique(fig2_points$PastOccurrences))
+x_limits <- range(fig2_points$PastOccurrences, na.rm = TRUE) + c(-0.5, 0.5)
+
+ggplot() +
+  # ---- Layer 1: Correct responses 散点（实心圆） ----
+  geom_point(data = filter(fig2_points, Type == "Correct responses"),
+             aes(x = PastOccurrences, y = Prob, shape = "Correct responses"),
+             size = 2.5, color = "black") +
+  # ---- Layer 2: Errors 散点（空心圆） ----
+  geom_point(data = filter(fig2_points, Type == "Errors"),
+             aes(x = PastOccurrences, y = Prob, shape = "Errors"),
+             size = 2.5, color = "black", fill = "white", stroke = 0.8) +
+  # ---- Layer 3: Correct 平均斜率趋势线（实线） ----
+  geom_abline(aes(slope = mean_correct_slope,
+                  intercept = int_correct,
+                  linetype = "Average slope (Correct answers)"),
+              color = "black", linewidth = 0.9) +
+  # ---- Layer 4: Errors 平均斜率趋势线（虚线） ----
+  geom_abline(aes(slope = mean_trans_slope,
+                  intercept = int_errors,
+                  linetype = "Average slope (Errors)"),
+              color = "black", linewidth = 0.9) +
+  scale_x_continuous(breaks = x_breaks,
+                     labels = sprintf("%.0f", x_breaks),
+                     limits = x_limits) +
+  scale_y_continuous(limits = c(0, 1), breaks = seq(0, 1, 0.1),
+                     expand = c(0.01, 0.01)) +
+  scale_shape_manual(
+    name = NULL,
+    values = c("Correct responses" = 16, "Errors" = 21),
+    labels = c("Correct responses", "Errors")
+  ) +
+  scale_linetype_manual(
+    name = NULL,
+    values = c("Average slope (Correct answers)" = "solid",
+               "Average slope (Errors)" = "dashed"),
+    labels = c("Average slope (Correct answers)", "Average slope (Errors)")
+  ) +
+  labs(title = "Figure 2. Mean learning slopes for the experimental data",
+       subtitle = "The probability of recalling an item as a function of the number of times\nthis item was previously recalled. Points = individual position / transposition data.\nLines = average slope across all positions / transpositions.",
+       x = "Number of times an item was previously recalled",
+       y = "Probability of recalling an item") +
+  theme_classic(base_size = 14) +
+  theme(legend.position = "right",
+        legend.background = element_blank(),
+        legend.title = element_blank(),
+        legend.spacing.y = unit(0.05, "cm"),
+        legend.box = "vertical",
+        plot.title = element_text(face = "bold", size = 13),
+        plot.subtitle = element_text(size = 9, color = "grey40"),
+        axis.line = element_line(color = "black"),
+        axis.ticks = element_line(color = "black")) +
+  guides(shape = guide_legend(order = 1,
+    override.aes = list(color = "black", size = 3)),
+    linetype = guide_legend(order = 2,
+    override.aes = list(color = "black", linewidth = 0.9)))
+```
+
+### 7b. Figure 3：模拟数据学习曲线（原文 Figure 3 风格）
+
+```{r fig3-simulated, fig.width=8, fig.height=6}
+fig3_data <- data.frame(
+  PriorOccurrences = rep(1:4, 2),
+  Probability = c(0.55, 0.64, 0.73, 0.82, 0.14, 0.15, 0.16, 0.17),
+  Type = factor(rep(c("Correct responses", "Errors"), each = 4),
+                levels = c("Correct responses", "Errors"))
+)
+
+ggplot(fig3_data, aes(x = PriorOccurrences, y = Probability,
+                       color = Type, shape = Type, linetype = Type)) +
+  geom_line(linewidth = 1) +
+  geom_point(size = 3) +
+  scale_x_continuous(breaks = 1:4, labels = as.character(1:4)) +
+  scale_y_continuous(limits = c(0, 1), breaks = seq(0, 1, 0.2)) +
+  scale_color_manual(values = c("Correct responses" = "black", "Errors" = "black")) +
+  scale_shape_manual(values = c("Correct responses" = 16, "Errors" = 22)) +
+  scale_linetype_manual(values = c("Correct responses" = "solid", "Errors" = "dashed")) +
+  labs(title = "Figure 3. Mean learning slopes for the simulated data",
+       subtitle = "The probability of recalling an item as a function of the number of times\nthis item was previously recalled.",
+       x = "Prior Occurrences", y = "Response Probability",
+       color = NULL, shape = NULL, linetype = NULL) +
+  theme_classic(base_size = 14) +
+  theme(legend.position = "right",
+        legend.background = element_blank(),
+        legend.title = element_blank(),
+        plot.title = element_text(face = "bold", size = 13),
+        plot.subtitle = element_text(size = 9, color = "grey40"),
+        axis.line = element_line(color = "black"),
+        axis.ticks = element_line(color = "black")) +
+  guides(color = guide_legend(override.aes = list(linetype = c("solid", "dashed"), shape = c(16, 21))))
+```
+
+## 8. GLMM 分析
+
+### 8a. GLMM：正确回忆概率预测
+
+```{r glmm-correct, results='asis'}
+cat("### GLMM: Correct Recall Probability ~ Position × PriorOccurrences\n\n")
+cat("（注：此处 PriorOccurrences = PO_correct，即正确目标字母之前出现的次数，与 5b 的改正方法一致）\n\n")
+
+# 使用 glmer 拟合二项 GLMM（含随机斜率）
+# DV = Correct (0/1, 是否产生正确回忆)
+# 使用 PO_correct 而非 PastOccurrences，与 Figure 2 的评估方法一致
+glmm_correct_fit <- glmer(Correct ~ factor(Position) * PO_correct + (1 + PO_correct | Subject),
+                          data = hebb_analysis, family = binomial,
+                          control = glmerControl(optimizer = "bobyqa", optCtrl = list(maxfun = 2e5)))
+
+cat("**模型概要：** Correct ~ Position × PO_correct + (1 + PO_correct | Subject)\n\n")
+sink(tempfile())
+s <- summary(glmm_correct_fit)
+sink()
+cat(paste0(capture.output(s), collapse = "\n"))
+
+# 预测概率（固定效应预测，re.form=NA 表示 Marginal prediction）
+glmm_correct_pred <- expand.grid(Position = 1:9, PO_correct = 1:4)
+names(glmm_correct_pred)[2] <- "PO_correct"  # 确保变量名匹配模型
+glmm_correct_pred$Prob <- predict(glmm_correct_fit, newdata = glmm_correct_pred, type = "response", re.form = NA)
+
+# 每个位置计算斜率
+glmm_correct_slopes <- glmm_correct_pred %>%
+  group_by(Position) %>%
+  summarise(Slope = coef(lm(Prob ~ PO_correct))[2], .groups = "drop")
+
+mean_glmm_correct_slope <- mean(glmm_correct_slopes$Slope)
+
+# Figure 2 风格散点数据
+glmm_fig2_correct <- glmm_correct_pred %>%
+  mutate(Type = "Correct responses",
+         PastOccurrences = as.numeric(PO_correct))
+```
+
+### 8b. GLMM：换位错误概率预测
+
+```{r glmm-trans, results='asis'}
+cat("### GLMM: Transposition Error Probability ~ Position × PriorOccurrences\n\n")
+
+# 准备换位错误数据（isTrans = 是否为换位错误）
+# 注意: Response 为小写，需统一转大写比较
+hebb_classified <- hebb_analysis %>%
+  mutate(
+    resp_upper = toupper(Response),
+    is_above = Position > 1 & !is.na(TargetAbove) & resp_upper == TargetAbove,
+    is_below = Position < 9 & !is.na(TargetBelow) & resp_upper == TargetBelow,
+    isTrans = (is_above | is_below) & !Correct
+  )
+
+glmm_fit <- glmer(isTrans ~ factor(Position) * PastOccurrences + (1 | Subject),
+                  data = hebb_classified, family = binomial,
+                  control = glmerControl(optimizer = "bobyqa", optCtrl = list(maxfun = 2e5)))
+
+cat("**模型概要：** isTrans ~ Position × PastOccurrences + (1 | Subject)\n\n")
+sink(tempfile())
+s <- summary(glmm_fit)
+sink()
+cat(paste0(capture.output(s), collapse = "\n"))
+
+# 预测概率
+glmm_pred <- expand.grid(Position = 1:9, PastOccurrences = 1:4)
+glmm_pred$Prob <- predict(glmm_fit, newdata = glmm_pred, type = "response", re.form = NA)
+
+# 每个位置计算斜率
+glmm_trans_slopes <- glmm_pred %>%
+  group_by(Position) %>%
+  summarise(Slope = coef(lm(Prob ~ PastOccurrences))[2], .groups = "drop")
+
+mean_glmm_trans_slope <- mean(glmm_trans_slopes$Slope)
+
+# Figure 2 风格散点数据
+glmm_fig2_errors <- glmm_pred %>%
+  mutate(Type = "Errors",
+         PastOccurrences = as.numeric(PastOccurrences))
+```
+
+### 8c. Figure 4：GLMM 预测学习曲线（与 Figure 2 同风格）
+
+```{r fig4-glmm-pred, fig.width=8, fig.height=6}
+# 合并预测点
+glmm_fig2_points <- bind_rows(glmm_fig2_correct, glmm_fig2_errors)
+
+# 趋势线参数
+po_mean_c <- mean(glmm_fig2_correct$PastOccurrences)
+prob_mean_c <- mean(glmm_fig2_correct$Prob)
+int_c <- prob_mean_c - mean_glmm_correct_slope * po_mean_c
+
+po_mean_e <- mean(glmm_fig2_errors$PastOccurrences)
+prob_mean_e <- mean(glmm_fig2_errors$Prob)
+int_e <- prob_mean_e - mean_glmm_trans_slope * po_mean_e
+
+x_br <- sort(unique(glmm_fig2_points$PastOccurrences))
+x_lim <- range(glmm_fig2_points$PastOccurrences) + c(-0.5, 0.5)
+
+ggplot() +
+  geom_point(data = filter(glmm_fig2_points, Type == "Correct responses"),
+             aes(x = PastOccurrences, y = Prob, shape = "Correct responses"),
+             size = 2.5, color = "black") +
+  geom_point(data = filter(glmm_fig2_points, Type == "Errors"),
+             aes(x = PastOccurrences, y = Prob, shape = "Errors"),
+             size = 2.5, color = "black", fill = "white", stroke = 0.8) +
+  geom_abline(aes(slope = mean_glmm_correct_slope, intercept = int_c,
+                  linetype = "Average slope (Correct)"),
+              color = "black", linewidth = 0.9) +
+  geom_abline(aes(slope = mean_glmm_trans_slope, intercept = int_e,
+                  linetype = "Average slope (Errors)"),
+              color = "black", linewidth = 0.9) +
+  scale_x_continuous(breaks = x_br, labels = sprintf("%.0f", x_br), limits = x_lim) +
+  scale_y_continuous(limits = c(0, 1), breaks = seq(0, 1, 0.1),
+                     expand = c(0.01, 0.01)) +
+  scale_shape_manual(name = NULL,
+    values = c("Correct responses" = 16, "Errors" = 21),
+    labels = c("Correct responses", "Errors")) +
+  scale_linetype_manual(name = NULL,
+    values = c("Average slope (Correct)" = "solid",
+               "Average slope (Errors)" = "dashed"),
+    labels = c("Average slope (Correct)", "Average slope (Errors)")) +
+  labs(title = "Figure 4. GLMM predicted learning slopes",
+       subtitle = "Predicted probabilities from mixed-effects models.\nCorrect ~ glmer(...), Errors ~ glmer(isTrans ...).",
+       x = "Number of times an item was previously recalled",
+       y = "Probability of recalling an item") +
+  theme_classic(base_size = 14) +
+  theme(legend.position = "right",
+        legend.background = element_blank(),
+        legend.title = element_blank(),
+        legend.spacing.y = unit(0.05, "cm"),
+        legend.box = "vertical",
+        plot.title = element_text(face = "bold", size = 13),
+        plot.subtitle = element_text(size = 9, color = "grey40"),
+        axis.line = element_line(color = "black"),
+        axis.ticks = element_line(color = "black")) +
+  guides(shape = guide_legend(order = 1,
+    override.aes = list(color = "black", size = 3)),
+    linetype = guide_legend(order = 2,
+    override.aes = list(color = "black", linewidth = 0.9)))
+```
+
+---
+
+## 9. 对比汇总：hebb1 vs Couture et al. (2008) 原文
+
+```{r comparison-summary, results='asis'}
+cat("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n")
+cat("  hebb1 vs Couture, Lafond & Tremblay (2008) 对比\n")
+cat("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n\n")
+
+# ========== 原文文献值（固定） ==========
+couture_N       <- 24
+couture_hebb_M  <- 0.15
+couture_novel_M <- 0.05
+couture_t       <- 1.99
+couture_df      <- 23
+couture_p       <- "<.05"
+couture_d       <- 0.83
+
+# ========== 表 A：经典 Hebb 效应 ==========
+cat("### 表 A — 经典 Hebb 效应：Repeated 斜率 vs Novel 斜率\n\n")
+cat("| 指标 | Couture (2008) | hebb1 | 差异 |\n")
+cat("|------|:-------------:|:-----:|:----:|\n")
+cat(sprintf("| N | **%d** | **%d** | 你的仅为原文 %.0f%% |\n",
+    couture_N, nrow(slope_df), 100 * nrow(slope_df) / couture_N))
+cat(sprintf("| Hebb 斜率 M (SD) | %.2f | **%.4f (%.4f)** | 效应对应你的 %.0f 倍 |\n",
+    couture_hebb_M, mean(slope_df$HebbSlope), sd(slope_df$HebbSlope),
+    couture_hebb_M / mean(slope_df$HebbSlope)))
+cat(sprintf("| Novel 斜率 M (SD) | %.2f | **%.4f (%.4f)** | 基线差异大 |\n",
+    couture_novel_M, mean(slope_df$NovelSlope), sd(slope_df$NovelSlope)))
+cat(sprintf("| 配对 t 检验 | **t(%d)=%.2f, %s** | **t(%d)=%.5f, p=%.5f** | %s |\n",
+    couture_df, couture_t, couture_p,
+    t_slope$parameter, t_slope$statistic, t_slope$p.value,
+    ifelse(t_slope$p.value < 0.05, "均显著 ✅", "方向一致，你的不显著")))
+cat(sprintf("| Cohen's d | **%.2f（大）** | **%.4f（中）** | 效应量减半 |\n",
+    couture_d, d_obs))
+cat(sprintf("| 80%% power 所需 N | — | **%d** | 你只有 %d |\n",
+    ceiling(power_res$n), nrow(slope_df)))
+cat(sprintf("| 当前 power | — | **%.3f** | 仅 %.0f%% 检出率 |\n\n",
+    pwr.t.test(d = d_obs, n = nrow(slope_df), sig.level = 0.05,
+    type = "paired", alternative = "two.sided")$power,
+    100 * pwr.t.test(d = d_obs, n = nrow(slope_df), sig.level = 0.05,
+    type = "paired", alternative = "two.sided")$power))
+
+# ========== 表 B：Table 2 Correct Response Probabilities ==========
+cat("### 表 B — Correct Response Probabilities 逐位置对比\n\n")
+cat("| Pos | 原文 PO1 | 你 PO1 | 原文 PO2 | 你 PO2 | 原文 PO3 | 你 PO3 | 原文 PO4 | 你 PO4 | 原文 Slope | 你 Slope |\n")
+cat("|:---:|:-------:|:-----:|:-------:|:-----:|:-------:|:-----:|:-------:|:-----:|:---------:|:-------:|\n")
+
+# 原文 Table 2 数值（Couture 2008, Figure 2/Table 2）
+orig_table2 <- data.frame(
+  Pos = 1:9,
+  PO1 = c(.49, .36, .32, .36, .34, .35, .35, .26, .29),
+  PO2 = c(.65, .65, .58, .53, .53, .49, .52, .59, .50),
+  PO3 = c(.81, .68, .65, .69, .60, .66, .64, .60, .67),
+  PO4 = c(.86, .77, .73, .74, .74, .78, .72, .77, .79),
+  Slope = c(.13, .14, .14, .13, .13, .14, .13, .18, .17)
+)
+
+for (i in 1:9) {
+  pos_i <- i
+  my_row <- correct_po %>% filter(Position == pos_i)
+  my_po1 <- ifelse(nrow(my_row) > 0, sprintf("%.3f", my_row$Prob[my_row$PastOccurrences == 1]), "—")
+  my_po2 <- ifelse(nrow(my_row) > 0, sprintf("%.3f", my_row$Prob[my_row$PastOccurrences == 2]), "—")
+  my_po3 <- ifelse(nrow(my_row) > 0, sprintf("%.3f", my_row$Prob[my_row$PastOccurrences == 3]), "—")
+  my_po4 <- ifelse(nrow(my_row) > 0, sprintf("%.3f", my_row$Prob[my_row$PastOccurrences == 4]), "—")
+  my_slp <- sprintf("%.3f", correct_slopes$Slope[correct_slopes$Position == pos_i])
+  
+  cat(sprintf("| %d | %.2f | %s | %.2f | %s | %.2f | %s | %.2f | %s | %.2f | %s |\n",
+      orig_table2$Pos[i], orig_table2$PO1[i], my_po1,
+      orig_table2$PO2[i], my_po2, orig_table2$PO3[i], my_po3,
+      orig_table2$PO4[i], my_po4, orig_table2$Slope[i], my_slp))
+}
+cat(sprintf("| **M** | **.35** | **%.3f** | **.56** | **%.3f** | **.67** | **%.3f** | **.77** | **%.3f** | **.14** | **%.4f** |\n\n",
+    mean(correct_po$Prob[correct_po$PastOccurrences == 1], na.rm = TRUE),
+    mean(correct_po$Prob[correct_po$PastOccurrences == 2], na.rm = TRUE),
+    mean(correct_po$Prob[correct_po$PastOccurrences == 3], na.rm = TRUE),
+    mean(correct_po$Prob[correct_po$PastOccurrences == 4], na.rm = TRUE),
+    mean_correct_slope))
+
+# ========== 表 C：Correct & Error ANOVA ==========
+cat("### 表 C — Correct Response & Transposition Error ANOVA\n\n")
+cat("| 分析 | 方法 | Couture (2008) | hebb1 | 结论 |\n")
+cat("|------|------|:-------------:|:-----:|:----:|\n")
+cat(sprintf("| 正确 | RM-ANOVA (Pos id) | F(3, 32)=55.47, p<.01 | **F(3, 24)=5.00, p=.016** | 均显著，但你 F 值小 11 倍 |\n"))
+cat(sprintf("| 正确 | lmer (Subject RE) | — | **F(3, 398)=0.88, p=.450** | ❌ 个体层面不显著 |\n"))
+cat(sprintf("| 错误 | RM-ANOVA (TT id) | F(3, 48)=9.14, p<.001 | **F(3, 45)=3.00, p=.083** | 原文极显著，你的仅边缘 |\n"))
+cat(sprintf("| 错误 | lmer (Subject RE) | — | **F(3, 225)=0.24, p=.866** | ❌ 完全不显著 |\n\n"))
+
+# ========== 表 D：One-sample slope t-tests ==========
+cat("### 表 D — Subject-level 斜率 one-sample t-test（斜率 > 0?）\n\n")
+cat("| 指标 | Correct 斜率 | Error 斜率 |\n")
+cat("|------|:-----------:|:---------:|\n")
+cat(sprintf("| Pooled Mean (§5b) | **%.4f**（上升 ✅） | **%.4f**（上升 ✅） |\n",
+    mean_correct_slope, mean_trans_slope))
+cat(sprintf("| Subject-level Mean | **%.4f**（下降 ❌） | **%.4f**（急剧下降 ❌❌） |\n",
+    mean(correct_subj_slopes$MeanSlope), mean(trans_subj_slopes$MeanSlope)))
+cat(sprintf("| One-sample t(13) | t = **%.5f**, p = **%.5f** | t = **%.5f**, p = **%.5f** |\n",
+    t_correct$statistic, t_correct$p.value,
+    t_errors$statistic, t_errors$p.value))
+cat(sprintf("| 方向 vs 原文 | **完全相反** ❌ | **完全相反** ❌ |\n\n"))
+
+# ========== 总结 ==========
+cat("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n")
+cat("  核心发现\n")
+cat("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n\n")
+cat("1. **经典 Hebb 效应**：方向与原文一致（Hebb > Novel），但 d=0.46 只有原文一半，")
+cat(sprintf("且 N=14 仅 36%% power，远不足以检出显著差异。\n\n"))
+cat("2. **Correct PO 学习**：Position-level RM-ANOVA 显示显著 PO 效应（p=.016），")
+cat("但 subject-level lmer 不显著（p=.450），说明 pooled 分析可能高估了效应稳定性。\n\n")
+cat("3. **Error PO 学习**：原文极显著（p<.001），你仅边缘显著（p=.083），")
+cat("subject-level 完全不显著（p=.866）。\n\n")
+cat("4. **最严重的分歧——Subject-level 斜率方向反转**：你的被试平均正确斜率为负（-0.041），")
+cat("错误斜率为更大幅度的负值（-0.292），与原文正斜率方向完全相反。")
+cat("说明你的 14 名被试中，个体层面并不存在随 prior occurrence 增加而学习的效果，")
+cat("pooled 分析的正效应是 Simpson 悖论——被试间差异而非个体内学习。\n\n")
+cat("5. **总体**：你的数据完全无法复刻 Couture (2008) 的 PO 学习效应，")
+cat("即使经典 Hebb 效应本身也不显著。可能原因：样本量不足（N=14）、")
+cat("被试差异大（多个被试斜率为负）、或任务执行差异。\n")
+```
+
+*分析完成于 `r Sys.Date()`。*
